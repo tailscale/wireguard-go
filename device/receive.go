@@ -421,7 +421,7 @@ func (device *Device) RoutineHandshake(id int) {
 			} else {
 				device.config.metrics.HandshakeInitiatorCompleted.Add(1)
 			}
-			peer.timersSessionDerived()
+			peer.timersSessionDerived(msg.HasKEM)
 			peer.timersHandshakeComplete()
 			peer.SendPriorityMessage()
 			peer.SendKeepalive()
