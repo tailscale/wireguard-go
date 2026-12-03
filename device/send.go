@@ -279,7 +279,7 @@ func (peer *Peer) SendHandshakeResponse(isRetry bool) error {
 		return err
 	}
 
-	peer.timersSessionDerived()
+	peer.timersSessionDerived(response.HasKEM)
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 

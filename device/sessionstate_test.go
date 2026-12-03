@@ -27,15 +27,15 @@ func TestSessionStateFuncTransitions(t *testing.T) {
 	}
 
 	var got []sessionStateEvent
-	dev.SetSessionStateFunc(func(peer NoisePublicKey, state PeerSessionState) {
-		got = append(got, sessionStateEvent{peer, state})
+	dev.SetSessionStateFunc(func(peer NoisePublicKey, si PeerSessionInfo) {
+		got = append(got, sessionStateEvent{peer, si.State})
 	})
 	defer dev.SetSessionStateFunc(nil)
 
 	peer.noteSessionHandshakeStarted()
 	peer.noteSessionHandshakeStarted()
-	peer.timersSessionDerived()
-	peer.timersSessionDerived()
+	peer.timersSessionDerived(false)
+	peer.timersSessionDerived(false)
 	peer.sessionState.Lock()
 	peer.sessionState.sessionExpires = time.Now().Add(-time.Second)
 	peer.sessionState.Unlock()
@@ -64,20 +64,53 @@ func TestSessionStateHandshakeWhileEstablished(t *testing.T) {
 	}
 
 	var got []PeerSessionState
-	dev.SetSessionStateFunc(func(peer NoisePublicKey, state PeerSessionState) {
+	dev.SetSessionStateFunc(func(peer NoisePublicKey, si PeerSessionInfo) {
 		if peer != peerKey {
 			t.Fatalf("callback peer = %v; want %v", peer, peerKey)
 		}
-		got = append(got, state)
+		got = append(got, si.State)
 	})
 	defer dev.SetSessionStateFunc(nil)
 
-	peer.timersSessionDerived()
+	peer.timersSessionDerived(false)
 	peer.noteSessionHandshakeStarted()
 
 	want := []PeerSessionState{PeerSessionEstablished}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("session states = %#v; want %#v", got, want)
+	}
+}
+
+func TestSessionStateInfo(t *testing.T) {
+	dev := newTestDevice(t)
+	peer, err := dev.NewPeer(NoisePublicKey{6})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got []PeerSessionInfo
+	dev.SetSessionStateFunc(func(_ NoisePublicKey, si PeerSessionInfo) {
+		got = append(got, si)
+	})
+	defer dev.SetSessionStateFunc(nil)
+
+	peer.noteSessionHandshakeStarted()
+	peer.timersSessionDerived(false)
+	peer.timersSessionDerived(false)
+	peer.timersSessionDerived(true)
+	peer.timersSessionDerived(true)
+	peer.ZeroAndFlushAll()
+	peer.timersSessionDerived(false)
+
+	want := []PeerSessionInfo{
+		{State: PeerSessionHandshake},
+		{State: PeerSessionEstablished},
+		{State: PeerSessionEstablished, Hybrid: true},
+		{State: PeerSessionNone},
+		{State: PeerSessionEstablished},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("session infos = %+v; want %+v", got, want)
 	}
 }
 
@@ -90,8 +123,8 @@ func TestSetSessionStateFuncNil(t *testing.T) {
 	}
 
 	var got []PeerSessionState
-	dev.SetSessionStateFunc(func(peer NoisePublicKey, state PeerSessionState) {
-		got = append(got, state)
+	dev.SetSessionStateFunc(func(peer NoisePublicKey, si PeerSessionInfo) {
+		got = append(got, si.State)
 	})
 
 	peer.noteSessionHandshakeStarted()
@@ -99,7 +132,7 @@ func TestSetSessionStateFuncNil(t *testing.T) {
 	// Clearing the callback must not panic (a nil func value must store a nil
 	// pointer, not a pointer to a nil func) and must stop delivery.
 	dev.SetSessionStateFunc(nil)
-	peer.timersSessionDerived()
+	peer.timersSessionDerived(false)
 
 	want := []PeerSessionState{PeerSessionHandshake}
 	if !reflect.DeepEqual(got, want) {
@@ -116,11 +149,11 @@ func TestSessionStateHandshakeStopped(t *testing.T) {
 	}
 
 	var got []PeerSessionState
-	dev.SetSessionStateFunc(func(peer NoisePublicKey, state PeerSessionState) {
+	dev.SetSessionStateFunc(func(peer NoisePublicKey, si PeerSessionInfo) {
 		if peer != peerKey {
 			t.Fatalf("callback peer = %v; want %v", peer, peerKey)
 		}
-		got = append(got, state)
+		got = append(got, si.State)
 	})
 	defer dev.SetSessionStateFunc(nil)
 
@@ -168,9 +201,9 @@ func TestExpiredSessionRaceWithRefresh(t *testing.T) {
 			mu  sync.Mutex
 			got []PeerSessionState // guarded by mu
 		)
-		dev.SetSessionStateFunc(func(_ NoisePublicKey, s PeerSessionState) {
+		dev.SetSessionStateFunc(func(_ NoisePublicKey, si PeerSessionInfo) {
 			mu.Lock()
-			got = append(got, s)
+			got = append(got, si.State)
 			mu.Unlock()
 		})
 
@@ -192,7 +225,7 @@ func TestExpiredSessionRaceWithRefresh(t *testing.T) {
 			start.Wait()
 			peer.sessionState.Lock()
 			peer.sessionState.sessionExpires = future
-			peer.noteSessionStateLocked(PeerSessionEstablished)
+			peer.noteSessionEstablishedLocked(false)
 			peer.sessionState.Unlock()
 		})
 		done.Go(func() {

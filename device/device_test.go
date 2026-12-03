@@ -932,6 +932,55 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 	})
 }
 
+func TestPeerSessionInfo(t *testing.T) {
+	expiries := []struct {
+		name   string
+		expire func(pair testPair)
+	}{
+		{"aged", func(testPair) { time.Sleep(RejectAfterTime) }},
+		{"expired", func(pair testPair) {
+			for i := range pair {
+				pair[i].dev.LookupPeer(pair[i^1].dev.staticIdentity.publicKey).ExpireCurrentKeypairs()
+			}
+		}},
+	}
+	for _, hybrid := range []bool{false, true} {
+		for _, expiry := range expiries {
+			t.Run(fmt.Sprintf("hybrid=%v/%s", hybrid, expiry.name), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var last [2]atomic.Pointer[PeerSessionInfo]
+					pair := genTestPair(t, false, hybrid)
+					for i := range pair {
+						pair[i].dev.SetSessionStateFunc(func(_ NoisePublicKey, si PeerSessionInfo) {
+							last[i].Store(&si)
+						})
+					}
+
+					pair.Send(t, Ping, nil)
+					synctest.Wait()
+					for i := range pair {
+						got := last[i].Load()
+						want := PeerSessionInfo{State: PeerSessionEstablished, Hybrid: hybrid}
+						if got == nil || *got != want {
+							t.Errorf("peer %d: session info = %+v, want %+v", i, got, want)
+						}
+					}
+
+					expiry.expire(pair)
+					synctest.Wait()
+					for i := range pair {
+						got := last[i].Load()
+						want := PeerSessionInfo{State: PeerSessionExpired}
+						if got == nil || *got != want {
+							t.Errorf("peer %d: session info = %+v, want %+v", i, got, want)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
 func TestWithQueueStagedGlobalLimit(t *testing.T) {
 	tests := []struct {
 		name string

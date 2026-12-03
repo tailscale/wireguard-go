@@ -212,16 +212,16 @@ func (peer *Peer) timersHandshakeComplete() {
 }
 
 /* Should be called after an ephemeral key is created, which is before sending a handshake response or after receiving a handshake response. */
-func (peer *Peer) timersSessionDerived() {
+func (peer *Peer) timersSessionDerived(hybrid bool) {
 	if peer.timersActive() {
 		peer.sessionState.Lock()
 		peer.sessionState.sessionExpires = time.Now().Add(RejectAfterTime)
-		peer.noteSessionStateLocked(PeerSessionEstablished)
+		peer.noteSessionEstablishedLocked(hybrid)
 		peer.sessionState.Unlock()
 		peer.timers.sessionExpired.Mod(RejectAfterTime)
 		peer.timers.zeroKeyMaterial.Mod(RejectAfterTime * 3)
 	} else {
-		peer.noteSessionState(PeerSessionEstablished)
+		peer.noteSessionEstablished(hybrid)
 	}
 }
 
