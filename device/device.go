@@ -766,11 +766,25 @@ const (
 	PeerSessionExpired
 )
 
-// PeerSessionStateFunc is called when a peer's WireGuard session state changes.
+// PeerSessionInfo describes a peer's WireGuard session.
+type PeerSessionInfo struct {
+	// State is the current state of the session.
+	State PeerSessionState
+
+	// Hybrid is whether the session keys were derived
+	// from a hybrid post-quantum handshake,
+	// which gives the session hybrid forward secrecy.
+	//
+	// It is only set if State is [PeerSessionEstablished].
+	Hybrid bool
+}
+
+// PeerSessionStateFunc is called when a peer's WireGuard session state changes,
+// or when the peer rekeys and the info of the new session differs from the previous one.
 //
 // Calls are serialized per peer and delivered in that peer's transition order. The
 // callback must be cheap and must not call back into Device.
-type PeerSessionStateFunc func(peer NoisePublicKey, state PeerSessionState)
+type PeerSessionStateFunc func(peer NoisePublicKey, si PeerSessionInfo)
 
 // SetPeerLookupFunc sets the function used to look up peers by public key
 // when receiving packets for unknown peers.
