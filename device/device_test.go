@@ -899,13 +899,14 @@ func TestHandshakeMetrics(t *testing.T) {
 
 func TestHybridHandshakeMetrics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var initial, retry, response, initiatorCompleted, responderCompleted expvar.Int
+		var initial, retry, forceRetry, response, initiatorCompleted, responderCompleted expvar.Int
 		pair := genTestPair(t, false, true, WithMetrics(Metrics{
-			MessageHybridInitiationTXAttemptInitial: &initial,
-			MessageHybridInitiationTXAttemptRetry:   &retry,
-			MessageHybridResponseTXAttempt:          &response,
-			HandshakeHybridInitiatorCompleted:       &initiatorCompleted,
-			HandshakeHybridResponderCompleted:       &responderCompleted,
+			MessageHybridInitiationTXAttemptInitial:    &initial,
+			MessageHybridInitiationTXAttemptRetry:      &retry,
+			MessageHybridInitiationTXAttemptForceRetry: &forceRetry,
+			MessageHybridResponseTXAttempt:             &response,
+			HandshakeHybridInitiatorCompleted:          &initiatorCompleted,
+			HandshakeHybridResponderCompleted:          &responderCompleted,
 		}))
 
 		pair.Send(t, Ping, nil)
@@ -918,8 +919,9 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 			counter *expvar.Int
 			want    int64
 		}{
-			{"initial attempts", &initial, 1},
+			{"initial attempts", &initial, 0}, // lastSentHandshake backdating makes the first handshake a forceRetry
 			{"retry attempts", &retry, 0},
+			{"forced retry bit attempts", &forceRetry, 1},
 			{"response attempts", &response, 1},
 			{"initiator completions", &initiatorCompleted, 1},
 			{"responder completions", &responderCompleted, 1},
@@ -928,6 +930,18 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 			if got := tt.counter.Value(); got != tt.want {
 				t.Errorf("%s = %d, want %d", tt.name, got, tt.want)
 			}
+		}
+
+		// advance time past RekeyAfterTime, so that the next handshake counts
+		// as an "initial" attempt
+		time.Sleep(RekeyAfterTime)
+		peer := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)
+		before := initial.Value()
+		if err := peer.SendHandshakeInitiation(false); err != nil {
+			t.Fatal(err)
+		}
+		if got := initial.Value() - before; got != 1 {
+			t.Errorf("manual initiation added %d initial attempts, want 1", got)
 		}
 	})
 }
