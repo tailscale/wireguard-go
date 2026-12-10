@@ -178,9 +178,32 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.handshake.mutex.RUnlock()
 
 	peer.handshake.mutex.Lock()
-	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
+	now := time.Now()
+	if now.Sub(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.Unlock()
 		return nil
+	}
+	recentHandshakeMarkRetryBit := false
+	if !isRetry && now.Sub(peer.handshake.lastSentHandshake) < RekeyAfterTime {
+		// The retransmitHandshake timer, which upon expiration calls
+		// SendHandshakeInitiation, can race with other SendHandshakeInitiation
+		// call sites that trigger when overlay traffic is active.
+		//
+		// Only the retransmitHandshaker timer call site passes isRetry=true. We
+		// use this bool to mark a bit in the WireGuard transport header down
+		// below, in order to force DERP mirroring in magicsock, in case path
+		// MTU is problematic for hybrid handshakes.
+		//
+		// If a handshake went out recently enough that the current call is
+		// likely to be running alongside or racing with the retransmitHandshake
+		// timer, also consider this handshake a retry for our DERP mirroring
+		// strategy.
+		//
+		// Note that we can land here even if retransmitHandshake timer was
+		// never armed, e.g. [Peer.Start] backdating of lastSentHandshake, and
+		// [Peer.handshakeOnUserSend] forcing a handshake at the next overlay
+		// packet.
+		recentHandshakeMarkRetryBit = true
 	}
 	// handshakeOnUserSend is flipped false after lastSentHandshake checks,
 	// enabling eventual transmission at a future call of this method, while
@@ -198,12 +221,15 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	}
 	handshakeType := ""
 	if msg.HasKEM {
-		if isRetry {
+		switch {
+		case isRetry:
 			handshakeType = " (hybrid, retry)"
-		} else {
+		case recentHandshakeMarkRetryBit:
+			handshakeType = " (hybrid, forceRetryBit)"
+		default:
 			handshakeType = " (hybrid)"
 		}
-		msg.IsRetry = isRetry
+		msg.IsRetry = isRetry || recentHandshakeMarkRetryBit
 	}
 	peer.device.log.Verbosef("%v - Sending handshake initiation%s", peer, handshakeType)
 
@@ -219,13 +245,16 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
-	if isRetry {
+	switch {
+	case isRetry:
 		if msg.HasKEM {
 			peer.device.config.metrics.MessageHybridInitiationTXAttemptRetry.Add(1)
 		} else {
 			peer.device.config.metrics.MessageInitiationTXAttemptRetry.Add(1)
 		}
-	} else {
+	case recentHandshakeMarkRetryBit && msg.HasKEM:
+		peer.device.config.metrics.MessageHybridInitiationTXAttemptForceRetry.Add(1)
+	default:
 		if msg.HasKEM {
 			peer.device.config.metrics.MessageHybridInitiationTXAttemptInitial.Add(1)
 		} else {
