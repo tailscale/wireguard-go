@@ -244,6 +244,9 @@ type Metrics struct {
 	// MessageHybridInitiationTXAttemptRetry counts retry hybrid handshake
 	// initiation messages passed to the network send path.
 	MessageHybridInitiationTXAttemptRetry Counter
+	// MessageHybridInitiationTXAttemptForceRetry counts forced retry bit hybrid
+	// handshake initiation messages passed to the network send path.
+	MessageHybridInitiationTXAttemptForceRetry Counter
 	// MessageResponseTXAttempt counts handshake response messages passed to the
 	// network send path.
 	MessageResponseTXAttempt Counter
@@ -289,6 +292,9 @@ func (m *Metrics) fillNils() {
 	}
 	if m.MessageHybridInitiationTXAttemptRetry == nil {
 		m.MessageHybridInitiationTXAttemptRetry = noopCounter{}
+	}
+	if m.MessageHybridInitiationTXAttemptForceRetry == nil {
+		m.MessageHybridInitiationTXAttemptForceRetry = noopCounter{}
 	}
 	if m.MessageResponseTXAttempt == nil {
 		m.MessageResponseTXAttempt = noopCounter{}
