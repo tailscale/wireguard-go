@@ -28,10 +28,22 @@ type Keypair struct {
 	replayFilter replay.Filter
 	isInitiator  bool
 	// isHybrid is whether the keypair was derived from a hybrid IKhfs+psk2 handshake.
-	isHybrid    bool
+	isHybrid bool
+	// created's monotonic reading should count the time the system slept,
+	// where the platform supports it (see age).
 	created     time.Time
 	localIndex  uint32
 	remoteIndex uint32
+}
+
+// age is the time since the keypair was created. Some systems' monotonic
+// clocks count the time the system slept and others' do not, so age returns
+// the larger of the monotonic and wall-clock ages. Expiring early only starts
+// a new handshake (when the wall clock is set forward, say); expiring late
+// leaves a peer that woke sending under keys the other side has dropped.
+func (kp *Keypair) age() time.Duration {
+	now := time.Now()
+	return max(now.Sub(kp.created), now.Round(0).Sub(kp.created.Round(0)))
 }
 
 type Keypairs struct {
