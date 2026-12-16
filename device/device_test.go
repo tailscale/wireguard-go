@@ -919,9 +919,9 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 			counter *expvar.Int
 			want    int64
 		}{
-			{"initial attempts", &initial, 0}, // lastSentHandshake backdating makes the first handshake a forceRetry
+			{"initial attempts", &initial, 1},
 			{"retry attempts", &retry, 0},
-			{"forced retry bit attempts", &forceRetry, 1},
+			{"forced retry bit attempts", &forceRetry, 0},
 			{"response attempts", &response, 1},
 			{"initiator completions", &initiatorCompleted, 1},
 			{"responder completions", &responderCompleted, 1},
@@ -932,16 +932,16 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 			}
 		}
 
-		// advance time past RekeyAfterTime, so that the next handshake counts
-		// as an "initial" attempt
-		time.Sleep(RekeyAfterTime)
+		// advance time by RekeyTimeout, so that the next handshake counts
+		// as an "force retry bit" attempt
+		time.Sleep(RekeyTimeout)
 		peer := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)
-		before := initial.Value()
+		before := forceRetry.Value()
 		if err := peer.SendHandshakeInitiation(false); err != nil {
 			t.Fatal(err)
 		}
-		if got := initial.Value() - before; got != 1 {
-			t.Errorf("manual initiation added %d initial attempts, want 1", got)
+		if got := forceRetry.Value() - before; got != 1 {
+			t.Errorf("manual initiation added %d force retry attempts, want 1", got)
 		}
 	})
 }

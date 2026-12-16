@@ -200,9 +200,10 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		// strategy.
 		//
 		// Note that we can land here even if retransmitHandshake timer was
-		// never armed, e.g. [Peer.Start] backdating of lastSentHandshake, and
-		// [Peer.handshakeOnUserSend] forcing a handshake at the next overlay
-		// packet.
+		// never armed, e.g. [Peer.handshakeOnUserSend] forcing a handshake at
+		// the next overlay packet, or [Peer.SendHandshakeResponse] updating
+		// lastSentHandshake, and then moving from responder to initiator within
+		// RekeyAfterTime.
 		recentHandshakeMarkRetryBit = true
 	}
 	// handshakeOnUserSend is flipped false after lastSentHandshake checks,
