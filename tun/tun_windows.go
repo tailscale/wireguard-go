@@ -14,6 +14,7 @@ import (
 	"time"
 	_ "unsafe"
 
+	"github.com/tailscale/wireguard-go/conn"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
 )
@@ -44,6 +45,9 @@ type NativeTun struct {
 	close     atomic.Bool
 	forcedMTU int
 	outSizes  []int
+
+	readMu      sync.Mutex // held by Read and acquired by Close before ending the session
+	pendingRead []byte     // borrowed from the Wintun ring until the next Read or Close
 }
 
 var (
@@ -107,10 +111,15 @@ func (tun *NativeTun) Events() <-chan Event {
 }
 
 func (tun *NativeTun) Close() error {
-	var err error
 	tun.closeOnce.Do(func() {
 		tun.close.Store(true)
 		windows.SetEvent(tun.readWait)
+		tun.readMu.Lock()
+		if tun.pendingRead != nil {
+			tun.session.ReleaseReceivePacket(tun.pendingRead)
+			tun.pendingRead = nil
+		}
+		tun.readMu.Unlock()
 		tun.running.Wait()
 		tun.session.End()
 		if tun.wt != nil {
@@ -118,7 +127,7 @@ func (tun *NativeTun) Close() error {
 		}
 		close(tun.events)
 	})
-	return err
+	return nil
 }
 
 func (tun *NativeTun) MTU() (int, error) {
@@ -138,53 +147,77 @@ func (tun *NativeTun) ForceMTU(mtu int) {
 }
 
 func (tun *NativeTun) BatchSize() int {
-	// TODO: implement batching with wintun
-	return 1
+	return conn.IdealBatchSize
 }
 
-// Note: Read() and Write() assume the caller comes only from a single thread; there's no locking.
+// Read and Write each assume a single caller; they may run concurrently.
 
 func (tun *NativeTun) Read(slab []byte, packets []ReadPacket) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
-retry:
+	tun.readMu.Lock()
+	defer tun.readMu.Unlock()
+
 	if tun.close.Load() {
 		return 0, os.ErrClosed
 	}
+	if len(packets) == 0 || len(slab) < 2*ReadPacketSpacing {
+		return 0, ErrTooManySegments
+	}
+
+	n, offset := 0, ReadPacketSpacing
+	end := len(slab) - ReadPacketSpacing
+retry:
 	start := nanotime()
 	shouldSpin := tun.rate.current.Load() >= spinloopRateThreshold && uint64(start-tun.rate.nextStartTime.Load()) <= rateMeasurementGranularity*2
-	for {
+	for n < min(len(packets), tun.BatchSize()) {
 		if tun.close.Load() {
-			return 0, os.ErrClosed
+			return n, os.ErrClosed
 		}
-		packet, err := tun.session.ReceivePacket()
+		packet := tun.pendingRead
+		tun.pendingRead = nil
+		var err error
+		if packet == nil {
+			packet, err = tun.session.ReceivePacket()
+		}
 		switch err {
 		case nil:
-			dst := slab[ReadPacketSpacing : len(slab)-ReadPacketSpacing]
-			if len(packet) > len(dst) {
+			if len(packet) > end-offset {
+				if n > 0 {
+					// Keep ownership of this ring packet until the next Read.
+					tun.pendingRead = packet
+					return n, nil
+				}
 				tun.session.ReleaseReceivePacket(packet)
 				return 0, ErrTooManySegments
 			}
-			n := copy(dst, packet)
-			packets[0].Offset = ReadPacketSpacing
-			packets[0].Size = n
+			size := copy(slab[offset:end], packet)
+			packets[n] = ReadPacket{Offset: offset, Size: size}
 			tun.session.ReleaseReceivePacket(packet)
-			tun.rate.update(uint64(n))
-			return 1, nil
+			tun.rate.update(uint64(size))
+			n++
+			offset += size + ReadPacketSpacing
+			if offset >= end {
+				return n, nil
+			}
 		case windows.ERROR_NO_MORE_ITEMS:
+			if n > 0 {
+				return n, nil
+			}
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
-				windows.WaitForSingleObject(tun.readWait, windows.INFINITE)
+				if _, err := windows.WaitForSingleObject(tun.readWait, windows.INFINITE); err != nil {
+					return 0, fmt.Errorf("Read wait failed: %w", err)
+				}
 				goto retry
 			}
 			procyield(1)
-			continue
 		case windows.ERROR_HANDLE_EOF:
-			return 0, os.ErrClosed
+			return n, os.ErrClosed
 		case windows.ERROR_INVALID_DATA:
-			return 0, errors.New("Send ring corrupt")
+			return n, errors.New("Send ring corrupt")
+		default:
+			return n, fmt.Errorf("Read failed: %w", err)
 		}
-		return 0, fmt.Errorf("Read failed: %w", err)
 	}
+	return n, nil
 }
 
 func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
