@@ -904,6 +904,8 @@ func (peer *Peer) BeginSymmetricSession() error {
 	setZero(sendKey[:])
 	setZero(recvKey[:])
 
+	// TODO: use time.ExternalNow, whose monotonic reading counts sleep, once
+	// Go has it: https://github.com/golang/go/issues/36141
 	keypair.created = time.Now()
 	keypair.replayFilter.Reset()
 	keypair.isInitiator = isInitiator

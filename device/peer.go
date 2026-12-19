@@ -47,6 +47,7 @@ type Peer struct {
 	sessionState struct {
 		sync.Mutex
 		current        PeerSessionState
+		hybrid         bool // whether the established session used a hybrid handshake
 		sessionExpires time.Time
 	}
 
@@ -334,7 +335,7 @@ func (peer *Peer) Start() {
 	peer.runningState.queueReaders.Add(2)
 
 	peer.handshake.mutex.Lock()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyTimeout + time.Second))
+	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyAfterTime + time.Second))
 	peer.handshake.mutex.Unlock()
 
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
@@ -397,7 +398,7 @@ func (peer *Peer) ExpireCurrentKeypairs() {
 	handshake.mutex.Lock()
 	peer.device.indexTable.Delete(handshake.localIndex)
 	handshake.Clear()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyTimeout + time.Second))
+	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyAfterTime + time.Second))
 	handshake.mutex.Unlock()
 
 	keypairs := &peer.keypairs
@@ -541,22 +542,36 @@ func (peer *Peer) Stop() {
 	peer.ZeroAndFlushAll()
 }
 
-func (peer *Peer) noteSessionState(state PeerSessionState) {
+func (peer *Peer) noteSessionEstablished(hybrid bool) {
 	peer.sessionState.Lock()
 	defer peer.sessionState.Unlock()
-	peer.noteSessionStateLocked(state)
+	peer.noteSessionEstablishedLocked(hybrid)
+}
+
+// noteSessionEstablishedLocked is like [Peer.noteSessionStateLocked],
+// but for a transition to [PeerSessionEstablished].
+func (peer *Peer) noteSessionEstablishedLocked(hybrid bool) {
+	ss := &peer.sessionState
+	if ss.current == PeerSessionEstablished && ss.hybrid == hybrid {
+		return
+	}
+	ss.current, ss.hybrid = PeerSessionEstablished, hybrid
+	if f := peer.device.peerStateFn.Load(); f != nil {
+		(*f)(peer.handshake.remoteStatic, PeerSessionInfo{State: PeerSessionEstablished, Hybrid: hybrid})
+	}
 }
 
 // noteSessionStateLocked records a session state transition and delivers the
 // callback. The caller must hold peer.sessionState.Mutex during the
 // state determination and transition.
 func (peer *Peer) noteSessionStateLocked(state PeerSessionState) {
-	if peer.sessionState.current == state {
+	ss := &peer.sessionState
+	if ss.current == state {
 		return
 	}
-	peer.sessionState.current = state
+	ss.current, ss.hybrid = state, false
 	if f := peer.device.peerStateFn.Load(); f != nil {
-		(*f)(peer.handshake.remoteStatic, state)
+		(*f)(peer.handshake.remoteStatic, PeerSessionInfo{State: state})
 	}
 }
 

@@ -244,6 +244,9 @@ type Metrics struct {
 	// MessageHybridInitiationTXAttemptRetry counts retry hybrid handshake
 	// initiation messages passed to the network send path.
 	MessageHybridInitiationTXAttemptRetry Counter
+	// MessageHybridInitiationTXAttemptForceRetry counts forced retry bit hybrid
+	// handshake initiation messages passed to the network send path.
+	MessageHybridInitiationTXAttemptForceRetry Counter
 	// MessageResponseTXAttempt counts handshake response messages passed to the
 	// network send path.
 	MessageResponseTXAttempt Counter
@@ -289,6 +292,9 @@ func (m *Metrics) fillNils() {
 	}
 	if m.MessageHybridInitiationTXAttemptRetry == nil {
 		m.MessageHybridInitiationTXAttemptRetry = noopCounter{}
+	}
+	if m.MessageHybridInitiationTXAttemptForceRetry == nil {
+		m.MessageHybridInitiationTXAttemptForceRetry = noopCounter{}
 	}
 	if m.MessageResponseTXAttempt == nil {
 		m.MessageResponseTXAttempt = noopCounter{}
@@ -766,11 +772,25 @@ const (
 	PeerSessionExpired
 )
 
-// PeerSessionStateFunc is called when a peer's WireGuard session state changes.
+// PeerSessionInfo describes a peer's WireGuard session.
+type PeerSessionInfo struct {
+	// State is the current state of the session.
+	State PeerSessionState
+
+	// Hybrid is whether the session keys were derived
+	// from a hybrid post-quantum handshake,
+	// which gives the session hybrid forward secrecy.
+	//
+	// It is only set if State is [PeerSessionEstablished].
+	Hybrid bool
+}
+
+// PeerSessionStateFunc is called when a peer's WireGuard session state changes,
+// or when the peer rekeys and the info of the new session differs from the previous one.
 //
 // Calls are serialized per peer and delivered in that peer's transition order. The
 // callback must be cheap and must not call back into Device.
-type PeerSessionStateFunc func(peer NoisePublicKey, state PeerSessionState)
+type PeerSessionStateFunc func(peer NoisePublicKey, si PeerSessionInfo)
 
 // SetPeerLookupFunc sets the function used to look up peers by public key
 // when receiving packets for unknown peers.
@@ -907,7 +927,7 @@ func (device *Device) SendKeepalivesToPeersWithCurrentKeypair() {
 	device.peers.RLock()
 	for _, peer := range device.peers.keyMap {
 		peer.keypairs.RLock()
-		sendKeepalive := peer.keypairs.current != nil && !peer.keypairs.current.created.Add(RejectAfterTime).Before(time.Now())
+		sendKeepalive := peer.keypairs.current != nil && peer.keypairs.current.age() <= RejectAfterTime
 		peer.keypairs.RUnlock()
 		if sendKeepalive {
 			peers = append(peers, peer)

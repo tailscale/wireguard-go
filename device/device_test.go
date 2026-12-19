@@ -899,13 +899,14 @@ func TestHandshakeMetrics(t *testing.T) {
 
 func TestHybridHandshakeMetrics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var initial, retry, response, initiatorCompleted, responderCompleted expvar.Int
+		var initial, retry, forceRetry, response, initiatorCompleted, responderCompleted expvar.Int
 		pair := genTestPair(t, false, true, WithMetrics(Metrics{
-			MessageHybridInitiationTXAttemptInitial: &initial,
-			MessageHybridInitiationTXAttemptRetry:   &retry,
-			MessageHybridResponseTXAttempt:          &response,
-			HandshakeHybridInitiatorCompleted:       &initiatorCompleted,
-			HandshakeHybridResponderCompleted:       &responderCompleted,
+			MessageHybridInitiationTXAttemptInitial:    &initial,
+			MessageHybridInitiationTXAttemptRetry:      &retry,
+			MessageHybridInitiationTXAttemptForceRetry: &forceRetry,
+			MessageHybridResponseTXAttempt:             &response,
+			HandshakeHybridInitiatorCompleted:          &initiatorCompleted,
+			HandshakeHybridResponderCompleted:          &responderCompleted,
 		}))
 
 		pair.Send(t, Ping, nil)
@@ -920,6 +921,7 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 		}{
 			{"initial attempts", &initial, 1},
 			{"retry attempts", &retry, 0},
+			{"forced retry bit attempts", &forceRetry, 0},
 			{"response attempts", &response, 1},
 			{"initiator completions", &initiatorCompleted, 1},
 			{"responder completions", &responderCompleted, 1},
@@ -929,7 +931,68 @@ func TestHybridHandshakeMetrics(t *testing.T) {
 				t.Errorf("%s = %d, want %d", tt.name, got, tt.want)
 			}
 		}
+
+		// advance time by RekeyTimeout, so that the next handshake counts
+		// as an "force retry bit" attempt
+		time.Sleep(RekeyTimeout)
+		peer := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)
+		before := forceRetry.Value()
+		if err := peer.SendHandshakeInitiation(false); err != nil {
+			t.Fatal(err)
+		}
+		if got := forceRetry.Value() - before; got != 1 {
+			t.Errorf("manual initiation added %d force retry attempts, want 1", got)
+		}
 	})
+}
+
+func TestPeerSessionInfo(t *testing.T) {
+	expiries := []struct {
+		name   string
+		expire func(pair testPair)
+	}{
+		{"aged", func(testPair) { time.Sleep(RejectAfterTime) }},
+		{"expired", func(pair testPair) {
+			for i := range pair {
+				pair[i].dev.LookupPeer(pair[i^1].dev.staticIdentity.publicKey).ExpireCurrentKeypairs()
+			}
+		}},
+	}
+	for _, hybrid := range []bool{false, true} {
+		for _, expiry := range expiries {
+			t.Run(fmt.Sprintf("hybrid=%v/%s", hybrid, expiry.name), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var last [2]atomic.Pointer[PeerSessionInfo]
+					pair := genTestPair(t, false, hybrid)
+					for i := range pair {
+						pair[i].dev.SetSessionStateFunc(func(_ NoisePublicKey, si PeerSessionInfo) {
+							last[i].Store(&si)
+						})
+					}
+
+					pair.Send(t, Ping, nil)
+					synctest.Wait()
+					for i := range pair {
+						got := last[i].Load()
+						want := PeerSessionInfo{State: PeerSessionEstablished, Hybrid: hybrid}
+						if got == nil || *got != want {
+							t.Errorf("peer %d: session info = %+v, want %+v", i, got, want)
+						}
+					}
+
+					expiry.expire(pair)
+					synctest.Wait()
+					for i := range pair {
+						got := last[i].Load()
+						want := PeerSessionInfo{State: PeerSessionExpired}
+						if got == nil || *got != want {
+							t.Errorf("peer %d: session info = %+v, want %+v", i, got, want)
+						}
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestWithQueueStagedGlobalLimit(t *testing.T) {
