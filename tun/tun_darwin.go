@@ -24,6 +24,7 @@ type NativeTun struct {
 	tunFile     *os.File
 	events      chan Event
 	errors      chan error
+	done        chan struct{} // closed by Close; aborts write backoff
 	routeSocket int
 	closeOnce   sync.Once
 }
@@ -141,6 +142,7 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		tunFile: file,
 		events:  make(chan Event, 10),
 		errors:  make(chan error, 5),
+		done:    make(chan struct{}),
 	}
 
 	name, err := tun.Name()
@@ -241,16 +243,33 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 		default:
 			return i, unix.EAFNOSUPPORT
 		}
-		if _, err := tun.tunFile.Write(buf); err != nil {
+		if err := tun.writeWithRetry(buf); err != nil {
 			return i, err
 		}
 	}
 	return len(bufs), nil
 }
 
+// writeWithRetry writes one packet, retrying transient queue-full errors with
+// bounded exponential backoff. See [writeRetryBudget] for why darwin needs this
+// and why the budget is capped.
+//
+// It mirrors what tun_linux.go already gets for free from the runtime poller
+// ("poller retry on would block"); darwin writes through os.File, which has no
+// such retry, so the loop has to live here.
+func (tun *NativeTun) writeWithRetry(buf []byte) error {
+	return retryWrite(tun.done, func() error {
+		_, err := tun.tunFile.Write(buf)
+		return err
+	})
+}
+
 func (tun *NativeTun) Close() error {
 	var err1, err2 error
 	tun.closeOnce.Do(func() {
+		if tun.done != nil {
+			close(tun.done)
+		}
 		err1 = tun.tunFile.Close()
 		if tun.routeSocket != -1 {
 			unix.Shutdown(tun.routeSocket, unix.SHUT_RDWR)
