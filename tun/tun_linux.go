@@ -834,15 +834,17 @@ var errUnsupportedGSOPacket = errors.New("unsupported GSO packet")
 
 // setGSOOffsetsFromHeaders sets options.CsumStart and options.CsumOffset from
 // the IP header of in. It fails when the IP header is malformed, and returns
-// errUnsupportedGSOPacket when the transport protocol does not match
-// options.GSOType (this includes IPv6 extension headers, which are not walked).
+// errUnsupportedGSOPacket when the IP version or transport protocol does not
+// match options.GSOType (this includes IPv6 extension headers, which are not
+// walked).
 func setGSOOffsetsFromHeaders(in []byte, options *GSOOptions) error {
 	if len(in) < 1 {
 		return errors.New("packet is too short")
 	}
 	var iphLen int
 	var proto uint8
-	switch ipVersion := in[0] >> 4; ipVersion {
+	ipVersion := in[0] >> 4
+	switch ipVersion {
 	case 4:
 		if len(in) < 20 {
 			return fmt.Errorf("length of packet (%d) < minimum ipv4 header size (%d)", len(in), 20)
@@ -873,6 +875,9 @@ func setGSOOffsetsFromHeaders(in []byte, options *GSOOptions) error {
 	}
 	if proto != wantProto {
 		return fmt.Errorf("%w: transport protocol %d does not match GSO type %s", errUnsupportedGSOPacket, proto, options.GSOType)
+	}
+	if options.GSOType == GSOTCPv4 && ipVersion != 4 || options.GSOType == GSOTCPv6 && ipVersion != 6 {
+		return fmt.Errorf("%w: ip header version %d does not match GSO type %s", errUnsupportedGSOPacket, ipVersion, options.GSOType)
 	}
 	options.CsumStart = uint16(iphLen)
 	options.CsumOffset = csumOffset
