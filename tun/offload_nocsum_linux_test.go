@@ -79,20 +79,37 @@ func Test_handleVirtioReadNoCsumOffsets(t *testing.T) {
 }
 
 // A hardware-GRO packet whose offsets cannot be repaired, such as IPv6 with an
-// extension header, is dropped without closing the device.
+// extension header or a GSO type for the other IP version, is dropped without
+// closing the device.
 func Test_handleVirtioReadNoCsumOffsetsUnsupported(t *testing.T) {
-	pkt := tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck|header.TCPFlagPsh, 250, 1)
-	pkt[virtioNetHdrLen+6] = unix.IPPROTO_HOPOPTS
-	hdr := virtioNetHdr{
-		flags:   unix.VIRTIO_NET_HDR_F_DATA_VALID,
-		gsoType: unix.VIRTIO_NET_HDR_GSO_TCPV6,
-		gsoSize: 100,
+	ip4PortPriv := netip.MustParseAddrPort("10.0.0.1:1")
+	tests := []struct {
+		name    string
+		gsoType uint8
+		pkt     []byte
+	}{
+		{"ipv6 extension header", unix.VIRTIO_NET_HDR_GSO_TCPV6, func() []byte {
+			pkt := tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck|header.TCPFlagPsh, 250, 1)
+			pkt[virtioNetHdrLen+6] = unix.IPPROTO_HOPOPTS
+			return pkt
+		}()},
+		{"ipv6 with tcpv4 gso type", unix.VIRTIO_NET_HDR_GSO_TCPV4, tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck|header.TCPFlagPsh, 250, 1)},
+		{"ipv4 with tcpv6 gso type", unix.VIRTIO_NET_HDR_GSO_TCPV6, tcp4Packet(ip4PortPriv, ip4PortB, header.TCPFlagAck|header.TCPFlagPsh, 250, 1)},
 	}
-	hdr.encode(pkt)
-	out := make([]byte, 2*(1<<16-1))
-	packets := make([]ReadPacket, conn.IdealBatchSize)
-	n, err := handleVirtioRead(pkt, out, packets)
-	if err != nil || n != 0 {
-		t.Fatalf("got n=%d err=%v, want n=0 err=nil", n, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hdr := virtioNetHdr{
+				flags:   unix.VIRTIO_NET_HDR_F_DATA_VALID,
+				gsoType: tt.gsoType,
+				gsoSize: 100,
+			}
+			hdr.encode(tt.pkt)
+			out := make([]byte, 2*(1<<16-1))
+			packets := make([]ReadPacket, conn.IdealBatchSize)
+			n, err := handleVirtioRead(tt.pkt, out, packets)
+			if err != nil || n != 0 {
+				t.Fatalf("got n=%d err=%v, want n=0 err=nil", n, err)
+			}
+		})
 	}
 }
