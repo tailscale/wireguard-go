@@ -34,6 +34,11 @@ type Keypair struct {
 	created     time.Time
 	localIndex  uint32
 	remoteIndex uint32
+
+	// off, if non-nil, holds the send counter and the replay window instead of
+	// sendNonce and replayFilter, for the whole life of the keypair.
+	// It is set before the keypair is published and never changes.
+	off OffloadSession
 }
 
 // age is the time since the keypair was created. Some systems' monotonic
@@ -62,5 +67,8 @@ func (kp *Keypairs) Current() *Keypair {
 func (device *Device) DeleteKeypair(key *Keypair) {
 	if key != nil {
 		device.indexTable.Delete(key.localIndex)
+		if key.off != nil {
+			key.off.Revoke()
+		}
 	}
 }

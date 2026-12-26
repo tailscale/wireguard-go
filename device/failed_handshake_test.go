@@ -27,7 +27,7 @@ func newSynctestCapableDevice(tb testing.TB, opts ...Option) *Device {
 	}
 	binds := bindtest.NewChannelBinds()
 	tun := tuntest.NewChannelTUN()
-	dev := NewDevice(tun.TUN(), binds[0], NewLogger(LogLevelError, ""), opts...)
+	dev := NewDevice(tun.TUN(), binds[0], NewLogger(LogLevelError, ""), testOptions(opts...)...)
 	dev.SetPrivateKey(sk)
 	tb.Cleanup(dev.Close)
 	return dev

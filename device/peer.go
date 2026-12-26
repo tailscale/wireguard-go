@@ -42,7 +42,10 @@ type Peer struct {
 	txBytes             atomic.Uint64 // bytes send to peer (endpoint)
 	rxBytes             atomic.Uint64 // bytes received from peer
 	lastHandshakeNano   atomic.Int64  // nanoseconds since epoch
-	handshakeOnUserSend atomic.Bool   // attempt handshake following next outbound transport
+	handshakeOnUserSend atomic.Bool   // attempt handshake following next outbound transport, see [Peer.userSendArmed]
+
+	// offload is set by [Peer.Start] if [WithOffload] is used. See offload.go.
+	offload atomic.Pointer[OffloadPeer]
 
 	sessionState struct {
 		sync.Mutex
@@ -225,6 +228,7 @@ func (p *Peer) SetAllowedIPs(allowedIPs []netip.Prefix) {
 
 	f := mkIPInCIDRsTestFunc(allowedIPs)
 	p.state.testAllowedIP.Store(&f)
+	p.device.offloadBump() // after the store
 }
 
 // SetPresharedKey sets the optional WireGuard pre-shared key for this peer.
@@ -341,6 +345,7 @@ func (peer *Peer) Start() {
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
 
 	peer.timersStart()
+	peer.startOffload()
 
 	// Use the device batch size, not the bind batch size, as the device size is
 	// the size of the batch pools.
@@ -349,6 +354,7 @@ func (peer *Peer) Start() {
 	go peer.RoutineSequentialReceiver(batchSize)
 
 	peer.runningState.isRunning.Store(true)
+	peer.rearmOffloadTimers()
 
 	// A lazily-created peer that never completes a handshake otherwise never
 	// arms its reaping timer. Arm it here, while running under state.Lock, so
@@ -404,10 +410,15 @@ func (peer *Peer) ExpireCurrentKeypairs() {
 	keypairs := &peer.keypairs
 	keypairs.Lock()
 	if keypairs.current != nil {
-		keypairs.current.sendNonce.Store(RejectAfterMessages)
+		keypairs.current.expireNonce()
 	}
 	if next := keypairs.next.Load(); next != nil {
-		next.sendNonce.Store(RejectAfterMessages)
+		next.expireNonce()
+	}
+	if o := peer.loadOffload(); o != nil {
+		// Both directions, and the previous keypair too: when the private key is
+		// removed, magicsock stops receiving, but the data plane bypasses it.
+		o.RevokeSessions()
 	}
 	keypairs.Unlock()
 
@@ -531,6 +542,8 @@ func (peer *Peer) Stop() {
 	if !peer.runningState.isRunning.Swap(false) {
 		return
 	}
+
+	peer.stopOffload()
 
 	peer.waitQueueActors()
 

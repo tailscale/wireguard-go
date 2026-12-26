@@ -116,7 +116,7 @@ func (peer *Peer) SendPriorityMessage() {
 		return
 	}
 	keypair := peer.keypairs.Current()
-	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || keypair.age() >= RejectAfterTime {
+	if keypair == nil || keypair.loadNonce() >= RejectAfterMessages || keypair.age() >= RejectAfterTime {
 		// SendStagedPackets initializes a handshake when the keypair is invalid,
 		// but we explicitly avoid that here. A priority message is only intended
 		// to flow around symmetric session establishment, but it should never
@@ -152,9 +152,9 @@ func (peer *Peer) SendPriorityMessage() {
 	elem.peer = peer
 	peer.queue.nonceMu.Lock()
 	defer peer.queue.nonceMu.Unlock()
-	elem.nonce = keypair.sendNonce.Add(1) - 1
+	elem.nonce = keypair.takeNonce()
 	if elem.nonce >= RejectAfterMessages {
-		keypair.sendNonce.Store(RejectAfterMessages)
+		keypair.expireNonce()
 		peer.device.PutOutboundElement(elem)
 		peer.device.PutOutboundElementsContainer(elemsContainer)
 		return
@@ -206,10 +206,10 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		// RekeyAfterTime.
 		recentHandshakeMarkRetryBit = true
 	}
-	// handshakeOnUserSend is flipped false after lastSentHandshake checks,
+	// userSendArmed is flipped false after lastSentHandshake checks,
 	// enabling eventual transmission at a future call of this method, while
 	// still honoring [RekeyTimeout].
-	peer.handshakeOnUserSend.Store(false)
+	peer.setUserSendArmed(false)
 	peer.handshake.lastSentHandshake = time.Now()
 	peer.handshake.mutex.Unlock()
 
@@ -351,8 +351,8 @@ func (peer *Peer) keepKeyFreshSending() {
 	if keypair == nil {
 		return
 	}
-	txHandshake := peer.handshakeOnUserSend.Load()
-	nonce := keypair.sendNonce.Load()
+	txHandshake := peer.userSendArmed()
+	nonce := keypair.loadNonce()
 	if txHandshake || nonce > RekeyAfterMessages || (keypair.isInitiator && keypair.age() > RekeyAfterTime) {
 		peer.SendHandshakeInitiation(false)
 	}
@@ -485,6 +485,11 @@ func (device *Device) RoutineReadFromTUN(id int, queue tun.Reader) {
 			if peer == nil {
 				continue
 			}
+			if meta.FlowGen != 0 {
+				if o := peer.loadOffload(); o != nil {
+					o.LearnOut(meta.FlowGen, packet)
+				}
+			}
 
 			elem := elems[i]
 			buf.incRef()
@@ -601,7 +606,7 @@ top:
 	}
 
 	keypair := peer.keypairs.Current()
-	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || keypair.age() >= RejectAfterTime {
+	if keypair == nil || keypair.loadNonce() >= RejectAfterMessages || keypair.age() >= RejectAfterTime {
 		peer.queue.nonceMu.Unlock()
 		peer.SendHandshakeInitiation(false)
 		return
@@ -615,9 +620,9 @@ top:
 			i := 0
 			for _, elem := range elemsContainer.elems {
 				elem.peer = peer
-				elem.nonce = keypair.sendNonce.Add(1) - 1
+				elem.nonce = keypair.takeNonce()
 				if elem.nonce >= RejectAfterMessages {
-					keypair.sendNonce.Store(RejectAfterMessages)
+					keypair.expireNonce()
 					if elemsContainerOOO == nil {
 						elemsContainerOOO = peer.device.GetOutboundElementsContainer()
 					}

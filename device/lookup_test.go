@@ -22,7 +22,7 @@ func newTestDevice(tb testing.TB) *Device {
 		tb.Fatal(err)
 	}
 	tun := tuntest.NewChannelTUN()
-	dev := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
+	dev := NewDevice(tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""), testOptions()...)
 	dev.SetPrivateKey(sk)
 	tb.Cleanup(dev.Close)
 	return dev

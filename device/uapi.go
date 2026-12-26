@@ -119,6 +119,7 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 
 			sendf("last_handshake_time_sec=%d", secs)
 			sendf("last_handshake_time_nsec=%d", nano)
+			peer.foldOffload()
 			sendf("tx_bytes=%d", peer.txBytes.Load())
 			sendf("rx_bytes=%d", peer.rxBytes.Load())
 			sendf("persistent_keepalive_interval=%d", peer.persistentKeepaliveInterval.Load())
@@ -377,6 +378,7 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 			return nil
 		}
 		device.allowedips.RemoveByPeer(peer.Peer)
+		device.offloadBump() // after the store
 
 	case "allowed_ip":
 		device.log.Verbosef("%v - UAPI: Adding allowedip", peer.Peer)
@@ -388,6 +390,7 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 			return nil
 		}
 		device.allowedips.Insert(prefix, peer.Peer)
+		device.offloadBump() // after the store
 
 	case "protocol_version":
 		if value != "1" {
