@@ -166,6 +166,16 @@ func (peer *Peer) SendPriorityMessage() {
 }
 
 func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
+	// Without a private key nobody can answer. A client that is stopped removes
+	// its key but may keep its peers, and their pending timers would otherwise
+	// start handshakes and retry them for up to RekeyAttemptTime.
+	peer.device.staticIdentity.RLock()
+	noKey := peer.device.staticIdentity.privateKey.IsZero()
+	peer.device.staticIdentity.RUnlock()
+	if noKey {
+		return nil
+	}
+
 	if !isRetry {
 		peer.timers.handshakeAttempts.Store(0)
 	}
