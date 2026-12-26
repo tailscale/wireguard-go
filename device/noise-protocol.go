@@ -900,6 +900,8 @@ func (peer *Peer) BeginSymmetricSession() error {
 	keypair := new(Keypair)
 	keypair.send, _ = chacha20poly1305New(sendKey[:])
 	keypair.receive, _ = chacha20poly1305New(recvKey[:])
+	// This has to happen before SwapIndexForKeypair publishes the keypair.
+	peer.offloadKeypair(keypair, &sendKey, &recvKey, isInitiator)
 
 	setZero(sendKey[:])
 	setZero(recvKey[:])
@@ -938,6 +940,7 @@ func (peer *Peer) BeginSymmetricSession() error {
 		}
 		device.DeleteKeypair(previous)
 		keypairs.current = keypair
+		peer.activateKeypairLocked(keypair)
 	} else {
 		keypairs.next.Store(keypair)
 		device.DeleteKeypair(next)
@@ -964,5 +967,6 @@ func (peer *Peer) ReceivedWithKeypair(receivedKeypair *Keypair) bool {
 	peer.device.DeleteKeypair(old)
 	keypairs.current = keypairs.next.Load()
 	keypairs.next.Store(nil)
+	peer.activateKeypairLocked(keypairs.current)
 	return true
 }

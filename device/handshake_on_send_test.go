@@ -24,7 +24,7 @@ func TestScheduleHandshakeOnUserSend(t *testing.T) {
 
 		// known peer but no key material yet, flag stays false
 		dev.ScheduleHandshakeOnUserSend(peerKey)
-		if peer.handshakeOnUserSend.Load() {
+		if peer.userSendArmed() {
 			t.Fatal("flag armed without key material")
 		}
 
@@ -33,7 +33,7 @@ func TestScheduleHandshakeOnUserSend(t *testing.T) {
 		peer.keypairs.current = &Keypair{}
 		peer.keypairs.Unlock()
 		dev.ScheduleHandshakeOnUserSend(peerKey)
-		if !peer.handshakeOnUserSend.Load() {
+		if !peer.userSendArmed() {
 			t.Fatal("flag not armed despite key material")
 		}
 
@@ -42,7 +42,7 @@ func TestScheduleHandshakeOnUserSend(t *testing.T) {
 		peer.handshake.lastSentHandshake = time.Now()
 		peer.handshake.mutex.Unlock()
 		_ = peer.SendHandshakeInitiation(false)
-		if !peer.handshakeOnUserSend.Load() {
+		if !peer.userSendArmed() {
 			t.Fatal("flag cleared while inside RekeyTimeout window")
 		}
 
@@ -51,7 +51,7 @@ func TestScheduleHandshakeOnUserSend(t *testing.T) {
 
 		// we are now outside the RekeyTimeout window, the flag should clear
 		_ = peer.SendHandshakeInitiation(false)
-		if peer.handshakeOnUserSend.Load() {
+		if peer.userSendArmed() {
 			t.Fatal("flag not cleared after outside RekeyTimeout window")
 		}
 

@@ -102,6 +102,7 @@ type Device struct {
 		device  tun.Device
 		queues  []tun.Queue // device's read queues, at least one, see [tun.QueuesOf]
 		writeTo func(flow int, bufs [][]byte, offset int) (int, error)
+		verdict tun.VerdictWriter // device, or nil if it is no VerdictWriter
 
 		mtu atomic.Int32
 	}
@@ -120,6 +121,7 @@ type config struct {
 	queueHandshakeSize     int
 	queueStagedGlobalLimit int64
 	metrics                Metrics
+	offload                Offload // nil if unused
 }
 
 func (c *config) resolve() {
@@ -367,6 +369,7 @@ func (device *Device) isUp() bool {
 func removePeerLocked(device *Device, peer *Peer, key NoisePublicKey) {
 	// stop routing and processing of packets
 	device.allowedips.RemoveByPeer(peer)
+	device.offloadBump() // directly after the change, Stop may take a while
 	peer.Stop()
 
 	// remove from peer map
@@ -550,6 +553,7 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger, opts ...Opt
 	device.tun.mtu.Store(int32(mtu))
 	device.tun.queues = tun.QueuesOf(tunDevice)
 	device.tun.writeTo = tun.WriteToOf(tunDevice)
+	device.tun.verdict, _ = tunDevice.(tun.VerdictWriter)
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
 	device.rate.limiter.Init()
 	device.indexTable.Init()
@@ -657,6 +661,10 @@ func (device *Device) LookupActivePeer(pk NoisePublicKey) (_ *Peer, ok bool) {
 	device.peers.RLock()
 	defer device.peers.RUnlock()
 	p, ok := device.peers.keyMap[pk]
+	if ok {
+		// Callers use this to read the byte counters.
+		p.foldOffload()
+	}
 	return p, ok
 }
 
@@ -798,6 +806,7 @@ func (device *Device) SetPeerLookupFunc(f PeerLookupFunc) {
 	device.peers.Lock()
 	defer device.peers.Unlock()
 	device.peers.lookupFunc = f
+	device.offloadBump() // after the store
 }
 
 // SetPeerByIPPacketFunc sets the function used to look up peers by IP address
@@ -807,6 +816,7 @@ func (device *Device) SetPeerByIPPacketFunc(f PeerByIPPacketFunc) {
 	defer device.allowedips.mu.Unlock()
 	device.allowedips.peerByIPPacketFunc = f
 	device.allowedips.device = device
+	device.offloadBump() // after the store
 }
 
 // SetSessionStateFunc sets the function used to observe peer WireGuard session
@@ -874,7 +884,7 @@ func (device *Device) ScheduleHandshakeOnUserSend(peer NoisePublicKey) {
 	if !p.hasKeyMaterial() {
 		return
 	}
-	p.handshakeOnUserSend.Store(true)
+	p.setUserSendArmed(true)
 }
 
 func (device *Device) Close() {

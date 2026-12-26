@@ -24,6 +24,11 @@ type ReadPacket struct {
 	Offset int
 	// Size is the size of the packet.
 	Size int
+	// FlowGen is the generation of the device package's Offload under which the packet was
+	// accepted unmodified, or 0: do not learn its flow. A [Device] that does not
+	// know about generations leaves it alone, so whoever sets it must write it
+	// for every packet: callers reuse the slice.
+	FlowGen uint64
 }
 
 // ReadPacketSpacing is the number of bytes reserved before the first packet,
@@ -103,6 +108,15 @@ type MultiQueueDevice interface {
 	// WriteTo is [Device.Write] directed at one of the Device's write queues.
 	// Data written with the same flow id lands on the same write queue.
 	WriteTo(flow int, bufs [][]byte, offset int) (int, error)
+}
+
+// VerdictWriter is optionally implemented by a [Device] that filters the
+// packets written to it.
+type VerdictWriter interface {
+	// WriteToVerdict is [MultiQueueDevice.WriteTo]. In addition it compacts the
+	// accepted packets to bufs[:n] in place, and sets gens[i] for i < n like
+	// [ReadPacket.FlowGen]. len(gens) must be at least len(bufs).
+	WriteToVerdict(flow int, bufs [][]byte, offset int, gens []uint64) (n int, err error)
 }
 
 // WriteToOf returns dev's queue-aware write, or [Device.Write] for a Device

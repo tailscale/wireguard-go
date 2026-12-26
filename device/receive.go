@@ -439,9 +439,13 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 	device.log.Verbosef("%v - Routine: sequential receiver - started", peer)
 
 	bufs := make([][]byte, 0, maxBatchSize)
+	var gens []uint64
+	if device.config.offload != nil {
+		gens = make([]uint64, maxBatchSize)
+	}
 
 	for elemsContainer := range peer.queue.inbound {
-		peer.processInboundContainer(elemsContainer, bufs[:0])
+		peer.processInboundContainer(elemsContainer, bufs[:0], gens)
 	}
 }
 
@@ -451,7 +455,12 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 //
 // scratch is a length-0 slice used to assemble the per-packet buffers
 // passed to tun.device.Write; its backing array is reused across calls.
-func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsContainer, scratch [][]byte) {
+// gens is scratch space for [Peer.writeTUNLearn], unused without an [Offload].
+func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsContainer, scratch [][]byte, gens []uint64) {
+	// Sampled before the first policy read, which is AllowedPeerSourceIP
+	// below. The TUN's own sample would be too late for that one.
+	flowGen := peer.device.offloadGen()
+
 	// Invariants from RoutineSequentialReceiver; all should be unreachable.
 	if len(scratch) != 0 || cap(scratch) == 0 {
 		panic(fmt.Sprintf("processInboundContainer: scratch must be empty with non-zero cap; got len=%d cap=%d",
@@ -480,7 +489,7 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 			continue
 		}
 
-		if !elem.keypair.replayFilter.ValidateCounter(elem.counter, RejectAfterMessages) {
+		if !elem.keypair.validateCounter(elem.counter) {
 			device.config.metrics.MessageTransportRXDroppedReplay.Add(1)
 			continue
 		}
@@ -562,7 +571,7 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 		peer.timersDataReceived()
 	}
 	if len(scratch) > 0 {
-		_, err := peer.writeTUN(scratch, MessageTransportOffsetContent)
+		err := peer.writeTUNLearn(scratch, MessageTransportOffsetContent, flowGen, gens)
 		if err != nil && !device.isClosed() {
 			device.log.Errorf("Failed to write packets to TUN device: %v", err)
 		}

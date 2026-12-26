@@ -88,7 +88,7 @@ func expiredRetransmitHandshake(peer *Peer) {
 	if peer.timers.handshakeAttempts.Load() > MaxTimerHandshakes {
 		peer.device.log.Verbosef("%s - Handshake did not complete after %d attempts, giving up", peer, MaxTimerHandshakes+2)
 
-		if peer.timersActive() {
+		if peer.timersActive() && !peer.noteAnySent() {
 			peer.timers.sendKeepalive.Del()
 		}
 
@@ -116,6 +116,9 @@ func expiredRetransmitHandshake(peer *Peer) {
 }
 
 func expiredSendKeepalive(peer *Peer) {
+	if !peer.expireOffloadTimer(OffloadArmKeepalive) {
+		return
+	}
 	peer.SendKeepalive()
 	if peer.timers.needAnotherKeepalive.Load() {
 		peer.timers.needAnotherKeepalive.Store(false)
@@ -126,6 +129,9 @@ func expiredSendKeepalive(peer *Peer) {
 }
 
 func expiredNewHandshake(peer *Peer) {
+	if !peer.expireOffloadTimer(OffloadArmHandshake) {
+		return
+	}
 	peer.device.log.Verbosef("%s - Retrying handshake because we stopped hearing back after %d seconds", peer, int((KeepaliveTimeout + RekeyTimeout).Seconds()))
 	/* We clear the endpoint address src address, in case this is the cause of trouble. */
 	peer.markEndpointSrcForClearing()
@@ -161,16 +167,20 @@ func expiredPersistentKeepalive(peer *Peer) {
 	}
 }
 
+func newHandshakeDelay() time.Duration {
+	return KeepaliveTimeout + RekeyTimeout + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs))
+}
+
 /* Should be called after an authenticated data packet is sent. */
 func (peer *Peer) timersDataSent() {
-	if peer.timersActive() && !peer.timers.newHandshake.IsPending() {
-		peer.timers.newHandshake.Mod(KeepaliveTimeout + RekeyTimeout + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs)))
+	if peer.timersActive() && !peer.noteDataSent() && !peer.timers.newHandshake.IsPending() {
+		peer.timers.newHandshake.Mod(newHandshakeDelay())
 	}
 }
 
 /* Should be called after an authenticated data packet is received. */
 func (peer *Peer) timersDataReceived() {
-	if peer.timersActive() {
+	if peer.timersActive() && !peer.noteDataReceived() {
 		if !peer.timers.sendKeepalive.IsPending() {
 			peer.timers.sendKeepalive.Mod(KeepaliveTimeout)
 		} else {
@@ -181,14 +191,14 @@ func (peer *Peer) timersDataReceived() {
 
 /* Should be called after any type of authenticated packet is sent -- keepalive, data, or handshake. */
 func (peer *Peer) timersAnyAuthenticatedPacketSent() {
-	if peer.timersActive() {
+	if peer.timersActive() && !peer.noteAnySent() {
 		peer.timers.sendKeepalive.Del()
 	}
 }
 
 /* Should be called after any type of authenticated packet is received -- keepalive, data, or handshake. */
 func (peer *Peer) timersAnyAuthenticatedPacketReceived() {
-	if peer.timersActive() {
+	if peer.timersActive() && !peer.noteAnyReceived() {
 		peer.timers.newHandshake.Del()
 	}
 }
