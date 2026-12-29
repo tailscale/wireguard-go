@@ -22,6 +22,7 @@ const (
 	rateMeasurementGranularity = uint64((time.Second / 2) / time.Nanosecond)
 	spinloopRateThreshold      = 800000000 / 8                                   // 800mbps
 	spinloopDuration           = uint64(time.Millisecond / 80 / time.Nanosecond) // ~1gbit/s
+	wintunBatchSize            = 64
 )
 
 type rateJuggler struct {
@@ -138,8 +139,7 @@ func (tun *NativeTun) ForceMTU(mtu int) {
 }
 
 func (tun *NativeTun) BatchSize() int {
-	// TODO: implement batching with wintun
-	return 1
+	return wintunBatchSize
 }
 
 // Note: Read() and Write() assume the caller comes only from a single thread; there's no locking.
@@ -147,6 +147,9 @@ func (tun *NativeTun) BatchSize() int {
 func (tun *NativeTun) Read(slab []byte, packets []ReadPacket) (int, error) {
 	tun.running.Add(1)
 	defer tun.running.Done()
+	if len(packets) == 0 || len(slab) < 2*ReadPacketSpacing {
+		return 0, ErrTooManySegments
+	}
 retry:
 	if tun.close.Load() {
 		return 0, os.ErrClosed
@@ -166,11 +169,46 @@ retry:
 				return 0, ErrTooManySegments
 			}
 			n := copy(dst, packet)
-			packets[0].Offset = ReadPacketSpacing
-			packets[0].Size = n
+			packets[0] = ReadPacket{
+				Offset: ReadPacketSpacing,
+				Size:   n,
+			}
 			tun.session.ReleaseReceivePacket(packet)
-			tun.rate.update(uint64(n))
-			return 1, nil
+
+			count := 1
+			totalBytes := uint64(n)
+			maxPkts := min(len(packets), wintunBatchSize)
+			minSlot := max(tun.forcedMTU, 1500)
+			pos := ReadPacketSpacing + n + ReadPacketSpacing
+
+			// Non-blocking drain of any additional packets already queued in the
+			// Wintun ring buffer.
+			for count < maxPkts && pos+minSlot+ReadPacketSpacing <= len(slab) {
+				if tun.close.Load() {
+					break
+				}
+				nextPkt, nextErr := tun.session.ReceivePacket()
+				if nextErr != nil {
+					break
+				}
+				avail := len(slab) - ReadPacketSpacing - pos
+				if len(nextPkt) > avail {
+					tun.session.ReleaseReceivePacket(nextPkt)
+					break
+				}
+				nn := copy(slab[pos:len(slab)-ReadPacketSpacing], nextPkt)
+				packets[count] = ReadPacket{
+					Offset: pos,
+					Size:   nn,
+				}
+				tun.session.ReleaseReceivePacket(nextPkt)
+				totalBytes += uint64(nn)
+				count++
+				pos += nn + ReadPacketSpacing
+			}
+
+			tun.rate.update(totalBytes)
+			return count, nil
 		case windows.ERROR_NO_MORE_ITEMS:
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
 				windows.WaitForSingleObject(tun.readWait, windows.INFINITE)
@@ -194,9 +232,10 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 		return 0, os.ErrClosed
 	}
 
+	var totalBytes uint64
 	for i, buf := range bufs {
 		packetSize := len(buf) - offset
-		tun.rate.update(uint64(packetSize))
+		totalBytes += uint64(packetSize)
 
 		packet, err := tun.session.AllocateSendPacket(packetSize)
 		switch err {
@@ -206,12 +245,21 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 			tun.session.SendPacket(packet)
 			continue
 		case windows.ERROR_HANDLE_EOF:
+			if totalBytes > 0 {
+				tun.rate.update(totalBytes)
+			}
 			return i, os.ErrClosed
 		case windows.ERROR_BUFFER_OVERFLOW:
 			continue // Dropping when ring is full.
 		default:
+			if totalBytes > 0 {
+				tun.rate.update(totalBytes)
+			}
 			return i, fmt.Errorf("Write failed: %w", err)
 		}
+	}
+	if totalBytes > 0 {
+		tun.rate.update(totalBytes)
 	}
 	return len(bufs), nil
 }
