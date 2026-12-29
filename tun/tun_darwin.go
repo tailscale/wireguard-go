@@ -10,18 +10,26 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-const utunControlName = "com.apple.net.utun_control"
+const (
+	utunControlName    = "com.apple.net.utun_control"
+	darwinTUNBatchSize = 32
+	iosTUNBatchSize    = 16
+)
 
 type NativeTun struct {
 	name        string
 	tunFile     *os.File
+	rawConn     syscall.RawConn
+	mtu         atomic.Int32
 	events      chan Event
 	errors      chan error
 	routeSocket int
@@ -76,6 +84,7 @@ func (tun *NativeTun) routineRouteListener(tunIfindex int) {
 
 		// MTU changes
 		if mtu != statusMTU {
+			tun.mtu.Store(int32(mtu))
 			tun.events <- EventMTUUpdate
 		}
 		statusMTU = mtu
@@ -142,6 +151,12 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		events:  make(chan Event, 10),
 		errors:  make(chan error, 5),
 	}
+	if rc, err := file.SyscallConn(); err == nil {
+		tun.rawConn = rc
+	}
+	if mtu > 0 {
+		tun.mtu.Store(int32(mtu))
+	}
 
 	name, err := tun.Name()
 	if err != nil {
@@ -175,6 +190,8 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 			tun.Close()
 			return nil, err
 		}
+	} else if curMTU, err := tun.MTU(); err == nil && curMTU > 0 {
+		tun.mtu.Store(int32(curMTU))
 	}
 
 	return tun, nil
@@ -206,15 +223,19 @@ func (tun *NativeTun) Events() <-chan Event {
 }
 
 func (tun *NativeTun) Read(slab []byte, packets []ReadPacket) (int, error) {
-	// TODO: the BSDs look very similar in Read() and Write(). They should be
-	// collapsed, with platform-specific files containing the varying parts of
-	// their implementations.
 	select {
 	case err := <-tun.errors:
 		return 0, err
 	default:
+	}
+
+	if len(packets) == 0 || len(slab) < 2*ReadPacketSpacing {
+		return 0, io.ErrShortBuffer
+	}
+
+	if tun.rawConn == nil {
 		buf := slab[ReadPacketSpacing-4 : len(slab)-ReadPacketSpacing]
-		n, err := tun.tunFile.Read(buf[:])
+		n, err := tun.tunFile.Read(buf)
 		if n < 4 {
 			return 0, err
 		}
@@ -222,30 +243,131 @@ func (tun *NativeTun) Read(slab []byte, packets []ReadPacket) (int, error) {
 		packets[0].Size = n - 4
 		return 1, err
 	}
+
+	maxPkts := min(len(packets), tun.BatchSize())
+	minSlot := max(int(tun.mtu.Load()), 1500) + 4
+
+	var (
+		count   int
+		readErr error
+	)
+	rcErr := tun.rawConn.Read(func(fd uintptr) bool {
+		// Packet 0: wait via netpoller if no packet is queued yet.
+		for {
+			buf := slab[ReadPacketSpacing-4 : len(slab)-ReadPacketSpacing]
+			n, err := unix.Read(int(fd), buf)
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				return false
+			}
+			if err != nil {
+				readErr = err
+				return true
+			}
+			if n < 4 {
+				return true
+			}
+			packets[0] = ReadPacket{
+				Offset: ReadPacketSpacing,
+				Size:   n - 4,
+			}
+			count = 1
+			break
+		}
+
+		// Drain any additional already-queued packets without blocking.
+		pos := ReadPacketSpacing + packets[0].Size + ReadPacketSpacing
+		for count < maxPkts && pos+minSlot+ReadPacketSpacing <= len(slab) {
+			buf := slab[pos-4 : len(slab)-ReadPacketSpacing]
+			n, err := unix.Read(int(fd), buf)
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err != nil || n < 4 {
+				break
+			}
+			packets[count] = ReadPacket{
+				Offset: pos,
+				Size:   n - 4,
+			}
+			count++
+			pos += (n - 4) + ReadPacketSpacing
+		}
+		return true
+	})
+	if rcErr != nil {
+		return count, rcErr
+	}
+	return count, readErr
 }
 
 func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	if offset < 4 {
 		return 0, io.ErrShortBuffer
 	}
-	for i, buf := range bufs {
-		buf = buf[offset-4:]
-		buf[0] = 0x00
-		buf[1] = 0x00
-		buf[2] = 0x00
-		switch buf[4] >> 4 {
-		case 4:
-			buf[3] = unix.AF_INET
-		case 6:
-			buf[3] = unix.AF_INET6
-		default:
-			return i, unix.EAFNOSUPPORT
-		}
-		if _, err := tun.tunFile.Write(buf); err != nil {
-			return i, err
-		}
+	if len(bufs) == 0 {
+		return 0, nil
 	}
-	return len(bufs), nil
+
+	if tun.rawConn == nil {
+		for i, buf := range bufs {
+			buf = buf[offset-4:]
+			buf[0] = 0x00
+			buf[1] = 0x00
+			buf[2] = 0x00
+			switch buf[4] >> 4 {
+			case 4:
+				buf[3] = unix.AF_INET
+			case 6:
+				buf[3] = unix.AF_INET6
+			default:
+				return i, unix.EAFNOSUPPORT
+			}
+			if _, err := tun.tunFile.Write(buf); err != nil {
+				return i, err
+			}
+		}
+		return len(bufs), nil
+	}
+
+	written := 0
+	var writeErr error
+	rcErr := tun.rawConn.Write(func(fd uintptr) bool {
+		for written < len(bufs) {
+			buf := bufs[written][offset-4:]
+			buf[0] = 0x00
+			buf[1] = 0x00
+			buf[2] = 0x00
+			switch buf[4] >> 4 {
+			case 4:
+				buf[3] = unix.AF_INET
+			case 6:
+				buf[3] = unix.AF_INET6
+			default:
+				writeErr = unix.EAFNOSUPPORT
+				return true
+			}
+			_, err := unix.Write(int(fd), buf)
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				return false
+			}
+			if err != nil {
+				writeErr = err
+				return true
+			}
+			written++
+		}
+		return true
+	})
+	if rcErr != nil {
+		return written, rcErr
+	}
+	return written, writeErr
 }
 
 func (tun *NativeTun) Close() error {
@@ -284,6 +406,7 @@ func (tun *NativeTun) setMTU(n int) error {
 	if err != nil {
 		return fmt.Errorf("failed to set MTU on %s: %w", tun.name, err)
 	}
+	tun.mtu.Store(int32(n))
 
 	return nil
 }
@@ -309,7 +432,10 @@ func (tun *NativeTun) MTU() (int, error) {
 }
 
 func (tun *NativeTun) BatchSize() int {
-	return 1
+	if runtime.GOOS == "ios" {
+		return iosTUNBatchSize
+	}
+	return darwinTUNBatchSize
 }
 
 func socketCloexec(family, sotype, proto int) (fd int, err error) {
