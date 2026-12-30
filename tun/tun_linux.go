@@ -1268,6 +1268,43 @@ func CreateUnmonitoredTUNFromFD(fd int) (Device, string, error) {
 	return CreateUnmonitoredTUNFromFDs([]int{fd})
 }
 
+// CreateUnmonitoredTUNFromFDWithoutName creates a Device from a file
+// descriptor that is not backed by a kernel /dev/net/tun device, using name
+// as the interface name instead of querying it with TUNGETIFF. The fd must
+// carry raw IP packets with no packet-info or virtio header in either
+// direction. Offloads are disabled: BatchSize is always 1.
+//
+// This exists for platforms where a TUN-equivalent fd is handed out by an OS
+// framework (e.g. the HarmonyOS vpnExtension vNIC) inside a sandbox that
+// denies TUNGETIFF. MTU queries against name fail on such platforms; callers
+// should treat a failed MTU as a hint, not a hard error.
+func CreateUnmonitoredTUNFromFDWithoutName(fd int, name string) (Device, error) {
+	if name == "" || len(name) >= unix.IFNAMSIZ {
+		return nil, fmt.Errorf("invalid interface name %q", name)
+	}
+	// Set nonblocking before os.NewFile registers the fd with the runtime poller.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), "/dev/tun")
+	tun := &NativeTun{
+		events:    make(chan Event, 5),
+		errors:    make(chan error, 5),
+		batchSize: 1,
+	}
+	if err := appendQueue(tun, file); err != nil {
+		file.Close() // not saved, so tun.Close won't reach it
+		tun.Close()
+		return nil, err
+	}
+	// Seed the name cache so Name() never issues TUNGETIFF, which is denied
+	// for framework-provided fds in restricted sandboxes.
+	tun.nameOnce.Do(func() {
+		tun.nameCache = name
+	})
+	return tun, nil
+}
+
 // CreateUnmonitoredTUNFromFDs creates a Device from one descriptor per kernel
 // queue. It satisfies [MultiQueueDevice] when there is more than one.
 func CreateUnmonitoredTUNFromFDs(fds []int) (Device, string, error) {
