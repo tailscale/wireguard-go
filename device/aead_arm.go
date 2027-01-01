@@ -1,4 +1,4 @@
-//go:build arm
+//go:build arm && gc && !purego
 
 /* SPDX-License-Identifier: MIT
  *

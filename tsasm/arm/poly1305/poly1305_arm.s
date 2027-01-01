@@ -53,6 +53,8 @@
 // POSSIBILITY OF SUCH DAMAGE.
 // ----------------------------------------------------------------
 
+//go:build gc && !purego
+
 #include "textflag.h"
 #include "funcdata.h"
 
