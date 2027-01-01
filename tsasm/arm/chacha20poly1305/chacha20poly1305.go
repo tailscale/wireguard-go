@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build arm
+//go:build arm && gc && !purego
 
 // Package chacha20poly1305 provides a ChaCha20-Poly1305 AEAD built
 // from the hand-ported ChaCha20 and Poly1305 kernels in

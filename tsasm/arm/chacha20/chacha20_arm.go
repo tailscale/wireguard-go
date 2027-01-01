@@ -4,7 +4,7 @@
 // generated chacha20_arm.s carries the upstream BSD-3-Clause notice
 // in its file header.
 
-//go:build arm
+//go:build arm && gc && !purego
 
 //go:generate sh ../regen/regen.sh
 

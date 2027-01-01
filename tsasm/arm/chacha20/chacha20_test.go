@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build arm
+//go:build arm && gc && !purego
 
 package chacha20
 
