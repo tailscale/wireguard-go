@@ -266,6 +266,10 @@ func (tun *NativeTun) Read(slab []byte, packets []ReadPacket) (int, error) {
 				readErr = err
 				return true
 			}
+			if n == 0 {
+				readErr = io.EOF
+				return true
+			}
 			if n < 4 {
 				return true
 			}
@@ -285,7 +289,18 @@ func (tun *NativeTun) Read(slab []byte, packets []ReadPacket) (int, error) {
 			if err == unix.EINTR {
 				continue
 			}
-			if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err != nil || n < 4 {
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				break
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+			if n == 0 {
+				readErr = io.EOF
+				break
+			}
+			if n < 4 {
 				break
 			}
 			packets[count] = ReadPacket{
@@ -313,6 +328,9 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 
 	if tun.rawConn == nil {
 		for i, buf := range bufs {
+			if len(buf) <= offset {
+				return i, io.ErrShortBuffer
+			}
 			buf = buf[offset-4:]
 			buf[0] = 0x00
 			buf[1] = 0x00
@@ -336,6 +354,10 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	var writeErr error
 	rcErr := tun.rawConn.Write(func(fd uintptr) bool {
 		for written < len(bufs) {
+			if len(bufs[written]) <= offset {
+				writeErr = io.ErrShortBuffer
+				return true
+			}
 			buf := bufs[written][offset-4:]
 			buf[0] = 0x00
 			buf[1] = 0x00

@@ -8,6 +8,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -43,7 +44,7 @@ type NativeTun struct {
 	running   sync.WaitGroup
 	closeOnce sync.Once
 	close     atomic.Bool
-	forcedMTU int
+	forcedMTU atomic.Int32
 	outSizes  []int
 }
 
@@ -78,12 +79,12 @@ func CreateTUNWithRequestedGUID(ifname string, requestedGUID *windows.GUID, mtu 
 	}
 
 	tun := &NativeTun{
-		wt:        wt,
-		name:      ifname,
-		handle:    windows.InvalidHandle,
-		events:    make(chan Event, 10),
-		forcedMTU: forcedMTU,
+		wt:     wt,
+		name:   ifname,
+		handle: windows.InvalidHandle,
+		events: make(chan Event, 10),
 	}
+	tun.forcedMTU.Store(int32(forcedMTU))
 
 	tun.session, err = wt.StartSession(0x800000) // Ring capacity, 8 MiB
 	if err != nil {
@@ -123,7 +124,7 @@ func (tun *NativeTun) Close() error {
 }
 
 func (tun *NativeTun) MTU() (int, error) {
-	return tun.forcedMTU, nil
+	return int(tun.forcedMTU.Load()), nil
 }
 
 // TODO: This is a temporary hack. We really need to be monitoring the interface in real time and adapting to MTU changes.
@@ -131,8 +132,7 @@ func (tun *NativeTun) ForceMTU(mtu int) {
 	if tun.close.Load() {
 		return
 	}
-	update := tun.forcedMTU != mtu
-	tun.forcedMTU = mtu
+	update := int(tun.forcedMTU.Swap(int32(mtu))) != mtu
 	if update {
 		tun.events <- EventMTUUpdate
 	}
@@ -178,17 +178,27 @@ retry:
 			count := 1
 			totalBytes := uint64(n)
 			maxPkts := min(len(packets), wintunBatchSize)
-			minSlot := max(tun.forcedMTU, 1500)
+			minSlot := max(int(tun.forcedMTU.Load()), 1500)
 			pos := ReadPacketSpacing + n + ReadPacketSpacing
 
 			// Non-blocking drain of any additional packets already queued in the
 			// Wintun ring buffer.
+			var drainErr error
 			for count < maxPkts && pos+minSlot+ReadPacketSpacing <= len(slab) {
 				if tun.close.Load() {
 					break
 				}
 				nextPkt, nextErr := tun.session.ReceivePacket()
 				if nextErr != nil {
+					switch nextErr {
+					case windows.ERROR_NO_MORE_ITEMS:
+					case windows.ERROR_HANDLE_EOF:
+						drainErr = os.ErrClosed
+					case windows.ERROR_INVALID_DATA:
+						drainErr = errors.New("Send ring corrupt")
+					default:
+						drainErr = fmt.Errorf("Read failed: %w", nextErr)
+					}
 					break
 				}
 				avail := len(slab) - ReadPacketSpacing - pos
@@ -208,7 +218,7 @@ retry:
 			}
 
 			tun.rate.update(totalBytes)
-			return count, nil
+			return count, drainErr
 		case windows.ERROR_NO_MORE_ITEMS:
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
 				windows.WaitForSingleObject(tun.readWait, windows.INFINITE)
@@ -234,6 +244,12 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 
 	var totalBytes uint64
 	for i, buf := range bufs {
+		if offset < 0 || len(buf) < offset {
+			if totalBytes > 0 {
+				tun.rate.update(totalBytes)
+			}
+			return i, io.ErrShortBuffer
+		}
 		packetSize := len(buf) - offset
 		totalBytes += uint64(packetSize)
 
